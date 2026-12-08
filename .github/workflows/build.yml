@@ -99,6 +99,9 @@ jobs:
         with:
           submodules: true
 
+      - name: Ensure LLVM is up-to-date
+        run: choco upgrade llvm
+
       - name: Build Soup
         working-directory: server
         run: php Soup/build_lib.php
