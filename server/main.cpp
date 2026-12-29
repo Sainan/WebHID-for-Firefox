@@ -58,6 +58,54 @@ using namespace soup;
 	return soup::joaat::hash(hid.path);
 }
 
+// Windows exposes every top-level collection of a HID interface as its own device. This hash is the same for all collections of one interface.
+[[nodiscard]] static uint32_t hid_to_interface_hash(const hwHid& hid)
+{
+	std::string path = hid.path;
+#if SOUP_WINDOWS
+	// Example: \\?\HID#VID_1532&PID_00BF&MI_01&Col05#8&12345678&0&0004#{4d1e55b2-f16f-11cf-88cb-001111000030}
+	// The "&Col05" and the "&0004" are specific to the collection.
+	for (auto& c : path)
+	{
+		if (c >= 'A' && c <= 'Z')
+		{
+			c += ('a' - 'A');
+		}
+	}
+	const auto col = path.find("&col");
+	if (col != std::string::npos)
+	{
+		const auto instance = path.find('#', col);
+		if (instance != std::string::npos)
+		{
+			const auto instance_end = path.find('#', instance + 1);
+			const auto collection_index = path.rfind('&', instance_end);
+			if (instance_end != std::string::npos && collection_index != std::string::npos && collection_index > instance)
+			{
+				path.erase(collection_index, instance_end - collection_index);
+			}
+			path.erase(col, instance - col);
+		}
+	}
+	// Keyboard collections have "\kbd" after the interface class GUID, so leave out everything following the instance.
+	const auto guid = path.rfind("#{");
+	if (guid != std::string::npos)
+	{
+		path.erase(guid);
+	}
+#endif
+	return soup::joaat::hash(path);
+}
+
+[[nodiscard]] static bool hid_can_receive_reports(const hwHid& hid)
+{
+#if SOUP_WINDOWS
+	return !hid.is_protected;
+#else
+	return true;
+#endif
+}
+
 struct ReceiveReportsTask;
 
 struct ClientData
@@ -204,7 +252,8 @@ struct ListDevicesTask : public soup::Task
 						report_ids.emplace_back(std::to_string(i));
 					}
 				}
-				/* [11] */ msg.append(string::join(report_ids, ','));
+				/* [11] */ msg.append(string::join(report_ids, ',')).push_back(':');
+				/* [12] */ msg.append(std::to_string(hid_to_interface_hash(hid)));
 			}
 		}
 	}
@@ -383,7 +432,10 @@ fPOzDget78P/d2IgzbaKEA==
 					{
 						if (hid_to_hash(hid) == hid_hash && hid_is_permitted(hid))
 						{
-							Scheduler::get()->add<ReceiveReportsTask>(Scheduler::get()->getShared(s), std::move(hid), hid_hash);
+							if (hid_can_receive_reports(hid))
+							{
+								Scheduler::get()->add<ReceiveReportsTask>(Scheduler::get()->getShared(s), std::move(hid), hid_hash);
+							}
 							break;
 						}
 					}
