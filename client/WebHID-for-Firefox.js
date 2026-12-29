@@ -1,5 +1,21 @@
 (function()
 {
+	// Like Chrome's default permissions policy, only provide WebHID to frames that are same-origin with the top-level page.
+	if (window !== window.top)
+	{
+		try
+		{
+			if (window.top.location.origin !== window.location.origin)
+			{
+				return;
+			}
+		}
+		catch (e)
+		{
+			return; // Cross-origin
+		}
+	}
+
 	class HIDDevice extends EventTarget
 	{
 		_satisfiesOptions(options)
@@ -100,9 +116,14 @@
 	const requested_devices = JSON.parse(localStorage.getItem("WebHID for Firefox: requested devices") ?? "[]");
 	const save_requested_devices = () => localStorage.setItem("WebHID for Firefox: requested devices", JSON.stringify(requested_devices));
 
+	// Reports can be given as an ArrayBuffer or any view of one.
+	const to_bytes = (data) => ArrayBuffer.isView(data)
+		? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+		: new Uint8Array(data);
+
 	let devlist = [];
 	const hash_to_dev = {};
-	const phys_hash_to_dev = {};
+	const group_hash_to_dev = {};
 	let active_subscriptions = 0;
 	let ws_promise, devlist_promise, devlist_resolve;
 	const get_ws = function()
@@ -160,7 +181,9 @@
 							{
 								const hash = view.getUint32(1);
 								const dev = hash_to_dev[hash];
-								dev._featureReportResolve(new DataView(event.data.slice(6)));
+								const reportId = view.getUint8(5);
+								// The server includes the report id in the data. Like Chrome, omit it if the device doesn't use report ids.
+								dev._featureReportResolve(new DataView(event.data.slice(reportId == 0 ? 7 : 6)));
 							}
 							break;
 						}
@@ -181,12 +204,13 @@
 								const physHash = parseInt(msg[2]);
 								const vendorId = parseInt(msg[3]);
 								const collapseIntoSameDevice = (vendorId == 0x8089); // Shitty fix for Sayodevice which expects its collections to be grouped in the same HIDDevice even tho that's not how they present it to the OS.
-								const hash = (collapseIntoSameDevice ? physHash : hidHash);
+								const collapseInterface = (vendorId == 0x1532 && msg[12]); // Razer Synapse expects collections to be grouped by interface, as Chrome does.
+								const groupHash = (collapseIntoSameDevice ? physHash : parseInt(msg[12]));
 
 								let dev;
-								if (collapseIntoSameDevice)
+								if (collapseIntoSameDevice || collapseInterface)
 								{
-									dev = phys_hash_to_dev[physHash];
+									dev = group_hash_to_dev[groupHash];
 									if (dev && devlist.indexOf(dev) == -1)
 									{
 										devlist.push(dev);
@@ -194,7 +218,7 @@
 								}
 								else
 								{
-									dev = hash_to_dev[hash];
+									dev = hash_to_dev[hidHash];
 									if (dev)
 									{
 										devlist.push(dev);
@@ -261,7 +285,7 @@
 												msg.set([0], 0); // msg id
 												msg.set([coll._hash >> 24, (coll._hash >> 16) & 0xff, (coll._hash >> 8) & 0xff, coll._hash & 0xff], 1); // hid hash
 												msg.set([reportId], 5); // report id
-												msg.set(data, 6); // data
+												msg.set(to_bytes(data), 6); // data
 												ws.send(msg);
 												//console.info(`sendReport: sending reportId ${reportId} to collection with usage=${coll.usage}, usagePage=${coll.usagePage}`);
 												some = true;
@@ -286,7 +310,7 @@
 												msg.set([1], 0); // msg id
 												msg.set([coll._hash >> 24, (coll._hash >> 16) & 0xff, (coll._hash >> 8) & 0xff, coll._hash & 0xff], 1); // hid hash
 												msg.set([reportId], 5); // report id
-												msg.set(data, 6); // data
+												msg.set(to_bytes(data), 6); // data
 												ws.send(msg);
 												//console.info(`sendFeatureReport: sending reportId ${reportId} to collection with usage=${coll.usage}, usagePage=${coll.usagePage}`);
 												some = true;
@@ -318,7 +342,10 @@
 									};
 
 									devlist.push(dev);
-									phys_hash_to_dev[physHash] = dev;
+									if (collapseIntoSameDevice || collapseInterface)
+									{
+										group_hash_to_dev[groupHash] = dev;
+									}
 								}
 								hash_to_dev[hidHash] = dev;
 
@@ -383,17 +410,25 @@
 		}
 		return ws_promise;
 	};
-	const update_devlist = async function()
+	const update_devlist = function()
 	{
-		if (!devlist_promise)
+		// The promise has to be stored before anything is awaited, otherwise concurrent callers would each request a list and all but the last would wait forever.
+		devlist_promise ??= (async function()
 		{
-			const ws = await get_ws();
-			devlist = [];
-			devlist_promise = new Promise(resolve => devlist_resolve = resolve);
-			ws.send("list");
-		}
-		await devlist_promise;
-		devlist_promise = undefined;
+			try
+			{
+				const ws = await get_ws();
+				devlist = [];
+				const received = new Promise(resolve => devlist_resolve = resolve);
+				ws.send("list");
+				await received;
+			}
+			finally
+			{
+				devlist_promise = undefined;
+			}
+		})();
+		return devlist_promise;
 	};
 	const create_connect_prompt = function()
 	{
